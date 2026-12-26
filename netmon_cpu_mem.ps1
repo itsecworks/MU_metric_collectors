@@ -1,6 +1,6 @@
 ##############################################################################################################################################################
 #                                                                                                                                                            #
-# This Script collects measurements from netstat command                                                                                                     #
+# This Script collects memory and cpu metric from mobile user                                                                                                #
 # Syntax for output lines is json that devided by newline                                                                                                    #
 # Example:                                                                                                                                                   #
 # {"name":"In_Receives","currentuser":"akdaniel","gpgatewayaddress":"130.41.235.50","currentdomain":"PALOALTONETWORK","value":"1636236",                     #
@@ -40,13 +40,12 @@ $ScriptBlock = {
     # command to execute
     $CmdName = "cpu_mem"
 
-    $counter = 0
-    [array]$ExportCache = $null
+    $ExportCache = [System.Collections.Generic.List[string]]::new()
 
     while($true){
 
         # Get the GlobalProtect allocated IP with ServiceName PanGpd:
-        $gp_ipaddrs = Get-WmiObject Win32_NetworkAdapterConfiguration -Filter IPEnabled=True | where {$_.ServiceName -eq 'PanGpd'} | Select-Object -Property IPAddress
+        $gp_ipaddrs = Get-WmiObject Win32_NetworkAdapterConfiguration -Filter IPEnabled=True | Where-Object {$_.ServiceName -eq 'PanGpd'} | Select-Object -Property IPAddress
         # Its an array of 2 IPs in Windows, the 1st one is IPv4 and the 2nd one is IPV6.
         if ([bool]$gp_ipaddrs.IPAddress) {
             [string]$GPIPv4Address = $gp_ipaddrs.IPAddress[0]
@@ -56,23 +55,31 @@ $ScriptBlock = {
         }
 
         # Get the processid for PanGPS
-        $pangps_pid = (Get-Process | Where-Object {$_.ProcessName -match 'PanGPS'}).Id
+        $GPGatewayAddress = "0.0.0.0"
 
-        # Get the GlobalProtect Gateway IP from netstat with the processid:
-        $pangps_conns = (netstat -ano | Select-String -Pattern $pangps_pid)
-        Foreach ($item in $pangps_conns) {
-            $item = $item -replace '^\s+', ''
-            $item = $item -split '\s+'
-            $Proto = $item[0]
-            $LocalAddressPort = $item[1]
-            $ForeignAddressPort = $item[2]
-            if ($ForeignAddressPort -notlike "127.0.0.*" -and $ForeignAddressPort -notlike "0.0.0.*" -and $ForeignAddressPort -notlike '`*:`*') {
-                $GPGatewayAddress = ($ForeignAddressPort -split ':')[0]
+        # Get the Process object for PANGPS
+        $PanGPS = Get-Process -Name "PanGPS" -ErrorAction SilentlyContinue
+
+        if ($PanGPS) {
+
+            $Connections = Get-NetTCPConnection -ErrorAction SilentlyContinue |
+                Where-Object {
+                    $_.OwningProcess -eq $PanGPS.Id -and
+                    $_.State -eq "Established" -and
+                    $_.RemoteAddress -notin @(
+                        "127.0.0.1",
+                        "0.0.0.0",
+                        "::1",
+                        "::"
+                    )
+                }
+
+            if ($Connections) {
+                $GPGatewayAddress = (
+                    $Connections |
+                    Select-Object -First 1
+                ).RemoteAddress
             }
-        }
-
-        if (![bool]$GPGatewayAddress) {
-            $GPGatewayAddress = "0.0.0.0"
         }
 
         #get date for timestamp
@@ -82,7 +89,7 @@ $ScriptBlock = {
         $cpuTime = ((Get-Counter '\Processor(_Total)\% Processor Time').CounterSamples.CookedValue).ToString("#,0.00")
         $totalMem = (((Get-CimInstance Win32_PhysicalMemory | Measure-Object -Property capacity -Sum).Sum)/1048576).ToString()
         $availMem = ((Get-Counter '\Memory\Available MBytes').CounterSamples.CookedValue).ToString()
-        $usageMem = (100 * $availMem / $totalMem).ToString("#,0.00")
+        $usageMem = (100 * ($totalMem - $availMem) / $totalMem).ToString("#,0.00")
 
         $jsonBase = @{}
         $jsonBase.Add("timestamp",$TimeStamp)
@@ -91,27 +98,64 @@ $ScriptBlock = {
         $jsonBase.Add("gpgatewayaddress",$GPGatewayAddress)
         $jsonBase.Add("gpipv4address",$GPIPv4Address)
         $jsonBase.Add("subtype",$CmdName)
-        $jsonBase.Add("cpu",[long]$cpuTime)
+        $jsonBase.Add("usagecpu",[long]$cpuTime)
         $jsonBase.Add("totalmem",[long]$totalMem)
         $jsonBase.Add("availmem",[long]$availMem)
         $jsonBase.Add("usagemem",[long]$usageMem)
         $jsonBase | ConvertTo-Json -Compress | Out-File -FilePath "$logpath\${CmdName}_${FileTimestamp}_${CurrentUser}.json" -Append -Encoding Utf8
-        $ExportCache += $jsonBase | ConvertTo-Json -Compress
 
-        $counter++
-        if ($counter%$CacheExportSize -eq 0 -and (Test-Path -Path $SharedFolder )){
-            $ExportCache | Out-File -FilePath "$SharedFolder\${CmdName}_${FileTimestamp}_${CurrentUser}.json" -Append -Encoding utf8
-            if ($?){ [array]$ExportCache = $null }
+        # Add NDJSON formatted measurement to cache
+        $ExportCache.Add(
+            ($jsonBase | ConvertTo-Json -Compress)
+        )
+
+        # Export when cache reaches threshold
+        if ($ExportCache.Count -ge $CacheExportSize) {
+
+            try {
+                if (Test-Path -Path $SharedFolder) {
+
+                    $ExportCache | Out-File `
+                        -FilePath "$SharedFolder\${CmdName}_${FileTimestamp}_${CurrentUser}.json" `
+                        -Append `
+                        -Encoding utf8 `
+                        -ErrorAction Stop
+
+                    # Clear cache only after successful export
+                    $ExportCache.Clear()
+                }
+            }
+            catch {
+                Write-Warning "Export failed: $($_.Exception.Message)"
+            }
         }
 
-        sleep $timeperiod
+        Start-Sleep -Seconds $timeperiod
 
     }
 
 }
 
-Start-Job -Name $CmdName -scriptblock $ScriptBlock -ArgumentList($timeperiod, $DefaultTimeout, $CacheExportSize, $binpath, $logpath, $SharedFolder, $CurrentDomain, $CurrentUser, $FileTimestamp)
+$CmdName = "cpu_mem"
 
-while ((Get-Job).State -contains 'Running') {
-    Start-Sleep 60
+$Job = Start-Job `
+    -Name $CmdName `
+    -ScriptBlock $ScriptBlock `
+    -ArgumentList @(
+        $timeperiod,
+        $DefaultTimeout,
+        $CacheExportSize,
+        $binpath,
+        $logpath,
+        $SharedFolder,
+        $CurrentDomain,
+        $CurrentUser,
+        $FileTimestamp
+    )
+
+while ($Job.State -eq "Running") {
+    Start-Sleep -Seconds 60
+    $Job = Get-Job -Id $Job.Id
 }
+
+Receive-Job -Job $Job
