@@ -54,31 +54,113 @@ $ScriptBlock = {
             [string]$GPIPv4Address = "0.0.0.0"
         }
 
-        # Get the processid for PanGPS
+        # Set the initial value for GP gateway address
+        # Order of finding the gp gateway address:
+        # 1. Check TCP connection for an established PanGPS connection if client uses SSL
+        # 2. Check routing table if no TCP connection is found, check for unique /32 route with RouteMetric equal to 0
+        # 3. Check the GP client log files if neither of the above methods succeeds and extract the latest gateway with named capture groups from PanGPS*.logs
+
+        # Initial value
         $GPGatewayAddress = "0.0.0.0"
 
-        # Get the Process object for PANGPS
+        # Get the PanGPS process
         $PanGPS = Get-Process -Name "PanGPS" -ErrorAction SilentlyContinue
 
-        if ($PanGPS) {
+        # 1. Check TCP connections
+        $Connections = @()
 
-            $Connections = Get-NetTCPConnection -ErrorAction SilentlyContinue |
+        if ($PanGPS) {
+            $Connections = @(
+                Get-NetTCPConnection -ErrorAction SilentlyContinue |
+                    Where-Object {
+                        $_.OwningProcess -in @($PanGPS.Id) -and
+                        $_.State -eq "Established" -and
+                        $_.RemoteAddress -notin @(
+                            "127.0.0.1",
+                            "0.0.0.0",
+                            "::1",
+                            "::"
+                        )
+                    }
+            )
+        }
+
+        # 2. Check routing table
+        $routes = @(
+            Get-NetRoute -AddressFamily IPv4 -PolicyStore ActiveStore |
                 Where-Object {
-                    $_.OwningProcess -eq $PanGPS.Id -and
-                    $_.State -eq "Established" -and
-                    $_.RemoteAddress -notin @(
-                        "127.0.0.1",
-                        "0.0.0.0",
-                        "::1",
-                        "::"
-                    )
+                    $_.RouteMetric -eq 0 -and
+                    $_.DestinationPrefix -match '^\d{1,3}(\.\d{1,3}){3}/32$' -and
+                    $_.NextHop -ne '0.0.0.0'
+                }
+        )
+
+        # 3. Determine gateway using IF / ELSEIF / ELSE
+
+        if ($Connections.Count -gt 0) {
+
+            # Method 1: TCP connection
+            $GPGatewayAddress = $Connections[0].RemoteAddress
+
+        } elseif ($routes.Count -eq 1) {
+
+            # Method 2: RouteMetric 0
+            $GPGatewayAddress = $routes[0].DestinationPrefix.Split('/')[0]
+
+        } else {
+
+            # Method 3: PanGPS log analysis
+            $logPath = "C:\Program Files\Palo Alto Networks\GlobalProtect"
+
+            $pattern = 'Gateway:\s*(?<Gateway>[\w.-]+\.gw\.gpcloudservice\.com),\s*client IP:\s*(?<ClientIP>\d{1,3}(?:\.\d{1,3}){3})'
+
+            $results = @(
+                Get-ChildItem -Path $logPath -Filter "PanGPS*.log" -File -ErrorAction SilentlyContinue |
+                    Select-String -Pattern $pattern |
+                    ForEach-Object {
+
+                        $match = [regex]::Match($_.Line, $pattern)
+
+                        $timestampMatch = [regex]::Match(
+                            $_.Line,
+                            '\d{1,2}/\d{1,2}/\d{2}\s+\d{2}:\d{2}:\d{2}:\d{3}'
+                        )
+
+                        if ($match.Success -and $timestampMatch.Success) {
+
+                            [PSCustomObject]@{
+                                Timestamp = [datetime]::ParseExact(
+                                    $timestampMatch.Value,
+                                    "MM/dd/yy HH:mm:ss:fff",
+                                    [System.Globalization.CultureInfo]::InvariantCulture
+                                )
+                                GPGatewayAddress = $match.Groups["Gateway"].Value
+                                ClientIP = $match.Groups["ClientIP"].Value
+                            }
+                        }
+                    }
+            )
+            if ($results.Count -gt 0) {
+
+                $latest = $results |
+                    Sort-Object Timestamp -Descending |
+                    Select-Object -First 1
+
+                # Resolve gateway FQDN to IPv4
+                $GPGatewayAddress = Resolve-DnsName `
+                    -Name $latest.GPGatewayAddress `
+                    -Type A `
+                    -ErrorAction SilentlyContinue |
+                    Where-Object { $_.Type -eq "A" } |
+                    Select-Object -First 1 -ExpandProperty IPAddress
+
+                if (-not $GPGatewayAddress) {
+                    $GPGatewayAddress = "0.0.0.0"
+                    Write-Warning "Could not resolve gateway FQDN: $($latest.GPGatewayAddress)"
                 }
 
-            if ($Connections) {
-                $GPGatewayAddress = (
-                    $Connections |
-                    Select-Object -First 1
-                ).RemoteAddress
+            } else {
+                Write-Warning "No matching gateway address found."
             }
         }
 
