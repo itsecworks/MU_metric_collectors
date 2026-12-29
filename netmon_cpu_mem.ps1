@@ -7,7 +7,10 @@
 # "timestamp":"2023-06-09 02:19:52","subtype":"ipstats","gpipv4address":"10.47.140.216"}                                                                     #
 #                                                                                                                                                            #
 ##############################################################################################################################################################
-#
+
+# set vendor
+$vendor = "Palo Alto"
+
 # set the timeperiod in seconds between 2 measurements
 $timeperiod = 30
 # set the timeout if no reply comes
@@ -44,6 +47,9 @@ $ScriptBlock = {
 
     while($true){
 
+        ###################################################################
+        # STEP 1. COLLECT VPN POOL IP                                     #
+        ###################################################################
         # Get the GlobalProtect allocated IP with ServiceName PanGpd:
         $gp_ipaddrs = Get-WmiObject Win32_NetworkAdapterConfiguration -Filter IPEnabled=True | Where-Object {$_.ServiceName -eq 'PanGpd'} | Select-Object -Property IPAddress
         # Its an array of 2 IPs in Windows, the 1st one is IPv4 and the 2nd one is IPV6.
@@ -53,6 +59,10 @@ $ScriptBlock = {
         else {
             [string]$GPIPv4Address = "0.0.0.0"
         }
+
+        ###################################################################
+        # STEP 2. COLLECT VPN GATEWAY IP                                  #
+        ###################################################################
 
         # Set the initial value for GP gateway address
         # Order of finding the gp gateway address:
@@ -164,8 +174,9 @@ $ScriptBlock = {
             }
         }
 
-        #get date for timestamp
-        $TimeStamp = (get-date).ToString("yyyy-MM-dd HH:mm:ss")
+        ###################################################################
+        # STEP 3. COLLECT CPU AND MEMORY USAGE                            #
+        ###################################################################
 
         #run the command with parameters and save the output.
         $cpuTime = ((Get-Counter '\Processor(_Total)\% Processor Time').CounterSamples.CookedValue).ToString("#,0.00")
@@ -173,7 +184,15 @@ $ScriptBlock = {
         $availMem = ((Get-Counter '\Memory\Available MBytes').CounterSamples.CookedValue).ToString()
         $usageMem = (100 * ($totalMem - $availMem) / $totalMem).ToString("#,0.00")
 
+        ###################################################################
+        # STEP 4. EXPORT METRICS TO FILE IN JSON FORMATTED LINE (NDJSON)  #
+        ###################################################################
+
+        #get date for timestamp
+        $TimeStamp = (get-date).ToString("yyyy-MM-dd HH:mm:ss")
+
         $jsonBase = @{}
+        $jsonBase.Add("vendor",$vendor)
         $jsonBase.Add("timestamp",$TimeStamp)
         $jsonBase.Add("currentdomain",$CurrentDomain)
         $jsonBase.Add("currentuser",$CurrentUser)
@@ -186,6 +205,14 @@ $ScriptBlock = {
         $jsonBase.Add("usagemem",[long]$usageMem)
         $jsonBase | ConvertTo-Json -Compress | Out-File -FilePath "$logpath\${CmdName}_${FileTimestamp}_${CurrentUser}.json" -Append -Encoding Utf8
 
+
+        #########################################################################
+        # STEP 5. EXPORT METRICS TO CACHE FILE IN JSON FORMATTED LINE (NDJSON)  #
+        #########################################################################
+        #
+        # When logstash harvests the metrics it removes all files imported
+        # Only those files remain in the shared folder that logstash not yet imported
+        #
         # Add NDJSON formatted measurement to cache
         $ExportCache.Add(
             ($jsonBase | ConvertTo-Json -Compress)
