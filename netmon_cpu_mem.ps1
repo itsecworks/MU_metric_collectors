@@ -6,6 +6,10 @@
 # {"name":"In_Receives","currentuser":"akdaniel","gpgatewayaddress":"130.41.235.50","currentdomain":"PALOALTONETWORK","value":"1636236",                     #
 # "timestamp":"2023-06-09 02:19:52","subtype":"ipstats","gpipv4address":"10.47.140.216"}                                                                     #
 #                                                                                                                                                            #
+#  To get running job use
+#  Get-Job -State Running
+#  To kill it use
+#  Stop-Job -Id ...
 ##############################################################################################################################################################
 
 # set vendor
@@ -27,7 +31,10 @@ if(!(Test-Path -Path $logpath )){
 }
 
 #set the shared folder from where logstash reads the data
-$SharedFolder = $logpath + "\serverside"
+$SharedFolderpath = $logpath + "\serverside"
+if(!(Test-Path -Path $SharedFolderpath )){
+    New-Item -ItemType directory -Path $SharedFolderpath
+}
 
 # Get the current username with domain to synch with globalprotect logs
 $CurrentDomain = $env:userdomain
@@ -38,7 +45,7 @@ $FileTimestamp = (get-date).ToString("yyyy-MM-dd_HH-mm-ss")
 
 $ScriptBlock = {
 
-    param($timeperiod, $DefaultTimeout, $CacheExportSize, $binpath, $logpath, $SharedFolder, $CurrentDomain, $CurrentUser, $FileTimestamp)
+    param($timeperiod, $DefaultTimeout, $CacheExportSize, $binpath, $logpath, $SharedFolderpath, $CurrentDomain, $CurrentUser, $FileTimestamp, $vendor)
 
     # command to execute
     $CmdName = "cpu_mem"
@@ -120,12 +127,12 @@ $ScriptBlock = {
         } else {
 
             # Method 3: PanGPS log analysis
-            $logPath = "C:\Program Files\Palo Alto Networks\GlobalProtect"
+            $GP_logPath = "C:\Program Files\Palo Alto Networks\GlobalProtect"
 
             $pattern = 'Gateway:\s*(?<Gateway>[\w.-]+\.gw\.gpcloudservice\.com),\s*client IP:\s*(?<ClientIP>\d{1,3}(?:\.\d{1,3}){3})'
 
             $results = @(
-                Get-ChildItem -Path $logPath -Filter "PanGPS*.log" -File -ErrorAction SilentlyContinue |
+                Get-ChildItem -Path $GP_logPath -Filter "PanGPS*.log" -File -ErrorAction SilentlyContinue |
                     Select-String -Pattern $pattern |
                     ForEach-Object {
 
@@ -192,8 +199,8 @@ $ScriptBlock = {
         $TimeStamp = (get-date).ToString("yyyy-MM-dd HH:mm:ss")
 
         $jsonBase = @{}
-        $jsonBase.Add("vendor",$vendor)
         $jsonBase.Add("timestamp",$TimeStamp)
+        $jsonBase.Add("vendor",$vendor)
         $jsonBase.Add("currentdomain",$CurrentDomain)
         $jsonBase.Add("currentuser",$CurrentUser)
         $jsonBase.Add("gpgatewayaddress",$GPGatewayAddress)
@@ -204,7 +211,6 @@ $ScriptBlock = {
         $jsonBase.Add("availmem",[long]$availMem)
         $jsonBase.Add("usagemem",[long]$usageMem)
         $jsonBase | ConvertTo-Json -Compress | Out-File -FilePath "$logpath\${CmdName}_${FileTimestamp}_${CurrentUser}.json" -Append -Encoding Utf8
-
 
         #########################################################################
         # STEP 5. EXPORT METRICS TO CACHE FILE IN JSON FORMATTED LINE (NDJSON)  #
@@ -222,10 +228,10 @@ $ScriptBlock = {
         if ($ExportCache.Count -ge $CacheExportSize) {
 
             try {
-                if (Test-Path -Path $SharedFolder) {
+                if (Test-Path -Path $SharedFolderpath) {
 
                     $ExportCache | Out-File `
-                        -FilePath "$SharedFolder\${CmdName}_${FileTimestamp}_${CurrentUser}.json" `
+                        -FilePath "$SharedFolderpath\${CmdName}_${FileTimestamp}_${CurrentUser}.json" `
                         -Append `
                         -Encoding utf8 `
                         -ErrorAction Stop
@@ -238,11 +244,8 @@ $ScriptBlock = {
                 Write-Warning "Export failed: $($_.Exception.Message)"
             }
         }
-
         Start-Sleep -Seconds $timeperiod
-
     }
-
 }
 
 $CmdName = "cpu_mem"
@@ -256,10 +259,11 @@ $Job = Start-Job `
         $CacheExportSize,
         $binpath,
         $logpath,
-        $SharedFolder,
+        $SharedFolderpath,
         $CurrentDomain,
         $CurrentUser,
-        $FileTimestamp
+        $FileTimestamp,
+        $vendor
     )
 
 while ($Job.State -eq "Running") {
